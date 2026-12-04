@@ -1,2 +1,10 @@
+---
+profile: moderate
+
 skip_list:
-  - '503'
+  - role-name
+
+exclude_paths:
+  - .cache/
+  - .git/
+  - molecule/

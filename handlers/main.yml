@@ -1,5 +1,35 @@
 ---
-- name: Restart syslog-ng
-  service:
+- name: Check whether systemd is available
+  ansible.builtin.stat:
+    path: /run/systemd/system
+  register: syslog_systemd_runtime
+  listen: Restart syslog-ng
+
+- name: Restart syslog-ng via systemd
+  ansible.builtin.service:
     name: syslog-ng
     state: restarted
+  when: syslog_systemd_runtime.stat.exists
+  listen: Restart syslog-ng
+
+- name: Stop any existing syslog-ng process without systemd
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if pgrep -x syslog-ng >/dev/null 2>&1; then
+      pkill -x syslog-ng || true
+      sleep 1
+    fi
+  args:
+    executable: /bin/bash
+  when: not syslog_systemd_runtime.stat.exists
+  listen: Restart syslog-ng
+  changed_when: true
+
+- name: Start syslog-ng in the foreground container without systemd
+  ansible.builtin.command:
+    cmd: >-
+      syslog-ng
+      --no-caps
+      -f /etc/syslog-ng/syslog-ng.conf
+  when: not syslog_systemd_runtime.stat.exists
+  listen: Restart syslog-ng

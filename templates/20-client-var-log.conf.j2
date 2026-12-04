@@ -1,0 +1,35 @@
+# Ship almost all files under {{ syslog_client_var_log_dir }} to the log server.
+# FILE_NAME is rewritten into PROGRAM (relative to the base dir) because
+# file-source macros are not forwarded over the network protocol.
+# Exclusions use a filter: Ubuntu syslog-ng OSE has no exclude-pattern().
+
+source s_var_log {
+  wildcard-file(
+    base-dir("{{ syslog_client_var_log_dir }}")
+    filename-pattern("{{ syslog_client_var_log_filename_pattern }}")
+    recursive(yes)
+    follow-freq(1)
+    flags(no-parse)
+  );
+};
+
+filter f_var_log_exclude {
+  not (
+{% for regex in syslog_client_var_log_exclude_regexes %}
+    match("{{ regex }}" value("FILE_NAME")){% if not loop.last %} or{% endif %}
+
+{% endfor %}
+  );
+};
+
+rewrite r_var_log_path {
+  set("${FILE_NAME}" value("PROGRAM"));
+  subst("^{{ syslog_client_var_log_dir }}/", "", value("PROGRAM"));
+};
+
+log {
+  source(s_var_log);
+  filter(f_var_log_exclude);
+  rewrite(r_var_log_path);
+  destination({{ client_destination_server_alias }});
+};

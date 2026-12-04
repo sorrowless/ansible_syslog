@@ -1,11 +1,11 @@
 ---
-- name: Install latest version of OpenSSL
-  package:
-    name: openssl
-    state: present
-  register: task_result
-  until: task_result is success
-  retries: 10
+- name: Remove rsyslog when present
+  ansible.builtin.package:
+    name: rsyslog
+    state: absent
+  register: syslog_rsyslog_remove
+  until: syslog_rsyslog_remove is success
+  retries: 5
   delay: 2
 
 - name: Add an Apt signing key, uses whichever key is at the URL
@@ -26,21 +26,17 @@
   tags:
     - install_syslog-ng
 
-- name: Install latest version of syslog-ng
-  package:
-    name: syslog-ng
+- name: Ensure packages required by syslog-ng and TLS
+  ansible.builtin.package:
+    name:
+      - openssl
+      - python3-cryptography
+      - syslog-ng
     state: present
-  register: task_result
-  until: task_result is success
+    update_cache: true
+  register: syslog_package_result
+  until: syslog_package_result is success
   retries: 10
   delay: 2
   tags:
     - install_syslog-ng
-
-- name: Install python requirments
-  apt:
-    name: python3-pip
-
-- name: Install openssl requirments
-  pip:
-    name: cryptography>=1.3

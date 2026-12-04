@@ -1,52 +1,101 @@
 ---
+dependency:
+  name: shell
+  command: >
+    ansible-galaxy collection install -r
+    ${MOLECULE_PROJECT_DIRECTORY}/requirements.yml
+    --force-with-deps
+
 driver:
   name: docker
-lint: |
-  set -e
-  yamllint .
-  ansible-lint
-dependency:
-  name: galaxy
-  options:
-    ignore-certs: true
-    ignore-errors: true
-    role-file: requirements.yml
+
 platforms:
   - name: ca
-    image: "geerlingguy/docker-${MOLECULE_DISTRO:-ubuntu2004}-ansible:latest"
-    command: ${MOLECULE_DOCKER_COMMAND:-""}
-    volumes:
-      - /sys/fs/cgroup:/sys/fs/cgroup:ro
-    privileged: true
-    pre_build_image: true
-  - name: syslog_server
-    image: "geerlingguy/docker-${MOLECULE_DISTRO:-ubuntu2004}-ansible:latest"
-    command: ${MOLECULE_DOCKER_COMMAND:-""}
-    volumes:
-      - /sys/fs/cgroup:/sys/fs/cgroup:ro
-    privileged: true
-    pre_build_image: true
-  - name: syslog_client
-    image: "geerlingguy/docker-${MOLECULE_DISTRO:-ubuntu2004}-ansible:latest"
-    command: ${MOLECULE_DOCKER_COMMAND:-""}
-    volumes:
-      - /sys/fs/cgroup:/sys/fs/cgroup:ro
-    privileged: true
-    pre_build_image: true
+    image: "ubuntu:${MOLECULE_DISTRO:-24.04}"
+    dockerfile: Dockerfile.j2
+    pre_build_image: false
+    pull: false
+    privileged: false
+    override_command: true
+    command: "sleep infinity"
+    networks:
+      - name: syslog-mtls
+    tmpfs:
+      - /run
+      - /tmp
+  - name: syslog-server
+    image: "ubuntu:${MOLECULE_DISTRO:-24.04}"
+    dockerfile: Dockerfile.j2
+    pre_build_image: false
+    pull: false
+    privileged: false
+    override_command: true
+    command: "sleep infinity"
+    networks:
+      - name: syslog-mtls
+    tmpfs:
+      - /run
+      - /tmp
+  - name: syslog-client
+    image: "ubuntu:${MOLECULE_DISTRO:-24.04}"
+    dockerfile: Dockerfile.j2
+    pre_build_image: false
+    pull: false
+    privileged: false
+    override_command: true
+    command: "sleep infinity"
+    networks:
+      - name: syslog-mtls
+    tmpfs:
+      - /run
+      - /tmp
+
 provisioner:
   name: ansible
+  config_options:
+    defaults:
+      interpreter_python: auto_silent
+      strategy: linear
+      stdout_callback: default
+  env:
+    ANSIBLE_ROLES_PATH: "${MOLECULE_PROJECT_DIRECTORY}/..:${MOLECULE_PROJECT_DIRECTORY}"
+    ANSIBLE_STRATEGY: linear
   playbooks:
-    converge: ${MOLECULE_PLAYBOOK:-converge.yml}
+    prepare: prepare.yml
+    converge: converge.yml
+    verify: verify.yml
   inventory:
     host_vars:
       ca:
+        ca_privatekey_password: molecule-test-passphrase
         ca_dir: /opt/syslog_ca
-        fetch_ca_cert: true
-      syslog_server:
-        local_ca_cert_dir: /tmp/ca_dir
-        push_ca_cert: true
+        fetch_ca_cert: false
+      syslog-server:
         is_syslog_server: true
-      syslog_client:
-        local_ca_cert_dir: /tmp/ca_dir
-        push_ca_cert: true
+        syslog_ca_host: ca
+        syslog_server_address: syslog-server
+        syslog_cert_common_name: syslog-server
+      syslog-client:
         is_syslog_server: false
+        syslog_ca_host: ca
+        syslog_server_address: syslog-server
+        syslog_cert_common_name: syslog-client
+    group_vars:
+      all:
+        ca_privatekey_password: molecule-test-passphrase
+
+verifier:
+  name: ansible
+
+scenario:
+  name: default
+  test_sequence:
+    - dependency
+    - destroy
+    - syntax
+    - create
+    - prepare
+    - converge
+    - idempotence
+    - verify
+    - destroy

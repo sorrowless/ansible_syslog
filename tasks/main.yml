@@ -1,12 +1,15 @@
 ---
-- name: Check provided options
-  import_tasks: _prechecks.yml
+- name: Check prerequisites
+  ansible.builtin.import_tasks: _prechecks.yml
 
-- name: Install requirments
-  import_tasks: install_requirements.yml
+- name: Install requirements
+  ansible.builtin.import_tasks: install_requirements.yml
 
-- name: SYSLOG Server TLS | Copy keys and certs
-  import_tasks: copy_files.yml
+- name: Ensure TLS directories
+  ansible.builtin.import_tasks: copy_files.yml
 
-- name: Install syslog-ng server templates
-  include_tasks: install_syslog_server_templates.yml
+- name: Issue and install TLS materials via CA
+  ansible.builtin.import_tasks: issue_certificate.yml
+
+- name: Install syslog-ng TLS configuration
+  ansible.builtin.import_tasks: install_syslog_server_templates.yml

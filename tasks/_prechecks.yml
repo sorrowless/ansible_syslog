@@ -1,12 +1,93 @@
 ---
 - name: Check OS type
-  fail:
-    msg: "Sorry, your OS type is not supported"
+  ansible.builtin.fail:
+    msg: "Sorry, only Ubuntu is supported"
   when: ansible_distribution != "Ubuntu"
 
-- name: Set syslog master common variable
-  delegate_to: localhost
-  delegate_facts: true
-  set_fact:
-    syslog_server_address: "{{ syslog_ip_address | default(ansible_default_ipv4.address) }}"
-  when: is_syslog_server
+- name: Check Ubuntu version
+  ansible.builtin.fail:
+    msg: >-
+      Ubuntu {{ ansible_distribution_version }} is not supported.
+      Supported versions: {{ syslog_supported_versions | join(', ') }}
+  when: ansible_distribution_version not in syslog_supported_versions
+
+- name: Require syslog_ca_host
+  ansible.builtin.fail:
+    msg: >-
+      syslog_ca_host must be set to the inventory hostname of the CA
+      managed by sorrowless.ca.
+  when: syslog_ca_host | length == 0
+
+- name: Ensure syslog_ca_host is in inventory
+  ansible.builtin.fail:
+    msg: >-
+      Host '{{ syslog_ca_host }}' is not in the current inventory.
+      The CA must be reachable from this play.
+  when: syslog_ca_host not in hostvars
+
+- name: Require CA private key passphrase on the CA host
+  ansible.builtin.fail:
+    msg: >-
+      hostvars['{{ syslog_ca_host }}'].ca_privatekey_password must be set
+      (for example via ansible-vault). The role needs it to sign CSRs.
+  when: >-
+    (hostvars[syslog_ca_host]['ca_privatekey_password'] | default(''))
+    | length == 0
+
+- name: Initialize syslog server host list
+  ansible.builtin.set_fact:
+    syslog_server_hosts: []
+  run_once: true
+
+- name: Discover syslog servers in inventory
+  ansible.builtin.set_fact:
+    syslog_server_hosts: "{{ syslog_server_hosts + [item] }}"
+  loop: "{{ groups['all'] }}"
+  when:
+    - item != "localhost"
+    - hostvars[item]['is_syslog_server'] | default(false) | bool
+  run_once: true
+
+- name: Require exactly one syslog server
+  ansible.builtin.assert:
+    that:
+      - syslog_server_hosts | length == 1
+    fail_msg: >-
+      Expected exactly one host with is_syslog_server=true in inventory,
+      found {{ syslog_server_hosts | length }}: {{ syslog_server_hosts | join(', ') }}
+  run_once: true
+
+- name: Resolve syslog server address for clients
+  ansible.builtin.set_fact:
+    syslog_server_address_resolved: >-
+      {{
+        syslog_server_address
+        if (syslog_server_address | string | length > 0)
+        else (
+          hostvars[syslog_server_hosts[0]]['ansible_default_ipv4']['address']
+          | default(
+            hostvars[syslog_server_hosts[0]]['ansible_host']
+            | default(syslog_server_hosts[0])
+          )
+        )
+      }}
+
+- name: Resolve certificate common name for this host
+  ansible.builtin.set_fact:
+    syslog_cert_cn: >-
+      {{
+        syslog_cert_common_name
+        if (syslog_cert_common_name | string | length > 0)
+        else (
+          syslog_server_address_resolved
+          if is_syslog_server | bool
+          else (
+            ansible_default_ipv4.address
+            | default(inventory_hostname)
+          )
+        )
+      }}
+
+- name: Set OpenSSL extension profile for this host
+  ansible.builtin.set_fact:
+    syslog_cert_extension: "{{ 'server_cert' if is_syslog_server | bool else 'client_cert' }}"

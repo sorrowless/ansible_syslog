@@ -1,109 +1,120 @@
 ---
+# Inventory hostname of the host where sorrowless.ca was applied.
+# Required. The role signs CSRs on this host and pulls CA materials from it.
+syslog_ca_host: ""
+
+# Paths on the CA host (must match sorrowless.ca defaults unless overridden there)
+syslog_ca_dir: /opt/syslog_ca
+syslog_ca_certs_dir: "{{ syslog_ca_dir }}/certs"
+syslog_ca_cert: "{{ syslog_ca_certs_dir }}/cacert.pem"
+syslog_ca_crl_dir: "{{ syslog_ca_dir }}/crl"
+syslog_ca_crl: "{{ syslog_ca_crl_dir }}/crl.pem"
+syslog_ca_csr_dir: "{{ syslog_ca_dir }}/csr"
+syslog_ca_keys_dir: "{{ syslog_ca_dir }}/private"
+syslog_ca_key: "{{ syslog_ca_keys_dir }}/cakey.pem"
+syslog_ca_openssl_config: "{{ syslog_ca_dir }}/openssl.cnf"
+
+# Local syslog-ng layout
 syslog_dir: /etc/syslog-ng
-syslog_ca_dir: "{{ syslog_dir }}/ca.d"
+syslog_ca_trust_dir: "{{ syslog_dir }}/ca.d"
 syslog_cert_dir: "{{ syslog_dir }}/cert.d"
 syslog_key_dir: "{{ syslog_dir }}/key.d"
 syslog_crl_dir: "{{ syslog_dir }}/crl"
-ca_cert_name: cacert.pem
-# In case you need to push local CA certificate
-push_ca_cert: true
-# Dir on localhost to save CA cert in
-local_ca_cert_dir: /tmp/ca_dir
-# Whether this host is server or client
-is_syslog_server: false
-# Explicitly set ip address for cases when client is behind NAT
-syslog_ip_address: "{{ ansible_default_ipv4.address }}"
-syslog_port: 6514
+syslog_conf_d_dir: "{{ syslog_dir }}/conf.d"
 
+syslog_ca_cert_name: cacert.pem
+syslog_ca_crl_name: crl.pem
+syslog_key_file: "{{ syslog_key_dir }}/syslog.key"
+syslog_cert_file: "{{ syslog_cert_dir }}/syslog.crt"
+syslog_csr_file: "{{ syslog_cert_dir }}/syslog.csr"
+
+# Whether this host is the central syslog-ng server (exactly one per inventory)
+is_syslog_server: false
+
+# Address clients use to reach the server. Empty = discover from inventory
+# (the host with is_syslog_server=true). Override for NAT / split DNS.
+syslog_server_address: ""
+
+# Explicit CN / subjectAltName for this host certificate.
+# Empty = use syslog_server_address on the server, ansible_default_ipv4.address
+# on clients.
+syslog_cert_common_name: ""
+
+# Subject fields for leaf CSRs (override to mirror the CA subject if needed)
+syslog_cert_country: RU
+syslog_cert_province: MSK
+syslog_cert_city: Moscow
+syslog_cert_org: BIG
+syslog_cert_ou: DevOps
+syslog_cert_email: admin@localhost
+
+syslog_key_size: 4096
+syslog_cert_days: 3650
+syslog_port: 6514
 upstream_repo: false
+
+# Owner/group for the private key. On Ubuntu syslog-ng runs as root by default.
+syslog_key_owner: root
+syslog_key_group: root
+syslog_key_mode: "0600"
+
+# Where the server stores remote logs: ${HOST}/${PROGRAM}
+syslog_remote_log_dir: /var/log/syslog-remote
+
+# Client: also ship almost all files under /var/log (see exclude patterns)
+syslog_client_collect_var_log: true
+syslog_client_var_log_dir: /var/log
+syslog_client_var_log_filename_pattern: "*"
+# Regexes matched against FILE_NAME (full path). Ubuntu syslog-ng OSE has no
+# wildcard-file exclude-pattern(), so filtering happens in the log path.
+syslog_client_var_log_exclude_regexes:
+  - "/journal(/|$)"
+  - "/private(/|$)"
+  - "/wtmp$"
+  - "/btmp$"
+  - "/lastlog$"
+  - "/faillog$"
+  - "\\.gz$"
+  - "\\.xz$"
+  - "\\.bz2$"
+  - "\\.zip$"
+  - "\\.[0-9]$"
+  - "\\.log\\.[0-9]"
+  - "/README"
+
 # Configuration settings
-# Target name for remote server destination config
 client_destination_server_alias: d_logserver
-# These configs are supposed to be common for all hosts, so it make sense to
-# override these on group level
+server_source_listen_alias: s_tcp
+server_listen_address: "0.0.0.0"
+
+# Minimal defaults: client ships local syslog/journal to the server.
+# File-based /var/log shipping lives in conf.d/20-client-var-log.conf.
 client_common_configs:
-  # nginx
-  - |
-    source s_nginx {
-      wildcard-file(
-        base-dir("/var/log/nginx/")
-        filename-pattern("*.log")
-        follow-freq(1)
-        recursive(yes)
-        program-override("nginx")
-      );
-    };
-  - |
-    rewrite r_nginx{
-      # We'll put full path with filename on client side and pull it back on
-      # server side
-      subst("nginx", "nginx-${FILE_NAME}", value("PROGRAM"));
-    };
-  - |
-    log {
-      source(s_nginx);
-      rewrite(r_nginx);
-      destination({{ client_destination_server_alias }});
-    };
-  # sudo
   - |
     log {
       source(s_src);
-      filter(f_auth);
       destination({{ client_destination_server_alias }});
     };
 server_common_configs:
-  # common destination
   - |
     destination d_by_host_filename {
       file(
-        "/var/log/syslog-remote/${HOST}/${PROGRAM}"
+        "{{ syslog_remote_log_dir }}/${HOST}/${PROGRAM}"
         create-dirs(yes)
         perm(0600)
       );
-    };
-  # nginx
-  - |
-    filter f_nginx {
-     match("nginx" value("PROGRAM"));
-    };
-  - |
-    rewrite r_nginx{
-      # Now we have only full path with filename in PROGRAM variable
-      subst("nginx-", "", value("PROGRAM"));
     };
   - |
     log {
       source({{ server_source_listen_alias }});
-      log {
-        filter(f_nginx);
-        rewrite(r_nginx);
-        destination(d_by_host_filename);
-      };
+      destination(d_by_host_filename);
     };
-  # sudo
-  - |
-    destination d_audit {
-      file(
-        "/var/log/syslog-remote/${HOST}/var/log/security/${PROGRAM}.audit"
-        create-dirs(yes)
-        perm(0600)
-      );
-    };
-  - |
-    log {
-        source({{ server_source_listen_alias }});
-        log {
-            filter(f_auth);
-            destination(d_audit);
-        };
-    };
-# Additional configs are per host, so it make sense to override these on host
-# level
+
 client_additional_configs: []
 server_additional_configs: []
 
-# Address syslog-ng will listen on
-server_listen_address: "0.0.0.0"
-# Source name for server for network listen
-server_source_listen_alias: s_tcp
+# Ubuntu releases supported by this role
+syslog_supported_versions:
+  - "22.04"
+  - "24.04"
+  - "26.04"

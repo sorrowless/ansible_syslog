@@ -1,0 +1,215 @@
+---
+- name: Verify CA materials remain intact
+  hosts: ca
+  become: true
+  gather_facts: true
+
+  vars:
+    ca_dir: /opt/syslog_ca
+    ca_cert: "{{ ca_dir }}/certs/cacert.pem"
+
+  tasks:
+    - name: Stat CA certificate
+      ansible.builtin.stat:
+        path: "{{ ca_cert }}"
+      register: ca_cert_stat
+
+    - name: Assert CA certificate exists
+      ansible.builtin.assert:
+        that:
+          - ca_cert_stat.stat.exists
+          - ca_cert_stat.stat.size > 0
+
+- name: Verify syslog-ng TLS hosts
+  hosts:
+    - syslog-server
+    - syslog-client
+  become: true
+  gather_facts: true
+
+  vars:
+    syslog_dir: /etc/syslog-ng
+    syslog_ca_trust_dir: "{{ syslog_dir }}/ca.d"
+    syslog_cert_dir: "{{ syslog_dir }}/cert.d"
+    syslog_key_dir: "{{ syslog_dir }}/key.d"
+    syslog_crl_dir: "{{ syslog_dir }}/crl"
+    syslog_key_file: "{{ syslog_key_dir }}/syslog.key"
+    syslog_cert_file: "{{ syslog_cert_dir }}/syslog.crt"
+    syslog_ca_cert_name: cacert.pem
+    expected_eku: "{{ 'TLS Web Server Authentication' if inventory_hostname == 'syslog-server' else 'TLS Web Client Authentication' }}"
+
+  tasks:
+    - name: Gather package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Assert required packages are installed
+      ansible.builtin.assert:
+        that:
+          - "'openssl' in ansible_facts.packages"
+          - "'python3-cryptography' in ansible_facts.packages"
+          - "'syslog-ng' in ansible_facts.packages"
+        fail_msg: Required syslog-ng / TLS packages are missing
+
+    - name: Stat TLS files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ syslog_key_file }}"
+        - "{{ syslog_cert_file }}"
+        - "{{ syslog_ca_trust_dir }}/{{ syslog_ca_cert_name }}"
+        - "{{ syslog_crl_dir }}/crl.pem"
+      register: tls_paths
+
+    - name: Assert TLS files exist
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.size > 0
+      loop: "{{ tls_paths.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Assert private key mode
+      ansible.builtin.assert:
+        that:
+          - tls_paths.results | selectattr('item', 'equalto', syslog_key_file) | map(attribute='stat.mode') | first == '0600'
+
+    - name: Verify leaf certificate against CA
+      ansible.builtin.command:
+        cmd: >-
+          openssl verify
+          -CAfile {{ syslog_ca_trust_dir }}/{{ syslog_ca_cert_name }}
+          {{ syslog_cert_file }}
+      register: leaf_verify
+      changed_when: false
+
+    - name: Assert leaf certificate verifies
+      ansible.builtin.assert:
+        that:
+          - "'OK' in leaf_verify.stdout"
+
+    - name: Read leaf certificate text
+      ansible.builtin.command:
+        cmd: openssl x509 -in {{ syslog_cert_file }} -noout -text
+      register: leaf_cert_text
+      changed_when: false
+
+    - name: Assert expected extended key usage
+      ansible.builtin.assert:
+        that:
+          - expected_eku in leaf_cert_text.stdout
+          - "'sha256WithRSAEncryption' in leaf_cert_text.stdout"
+        fail_msg: >-
+          Certificate on {{ inventory_hostname }} is missing expected EKU
+          ({{ expected_eku }}) or digest
+
+    - name: Register CA certificate hash
+      ansible.builtin.command:
+        cmd: openssl x509 -noout -hash -in {{ syslog_ca_trust_dir }}/{{ syslog_ca_cert_name }}
+      register: ca_hash
+      changed_when: false
+
+    - name: Stat CA hash link
+      ansible.builtin.stat:
+        path: "{{ syslog_ca_trust_dir }}/{{ ca_hash.stdout }}.0"
+      register: ca_hash_link
+
+    - name: Assert CA hash link exists
+      ansible.builtin.assert:
+        that:
+          - ca_hash_link.stat.exists
+          - ca_hash_link.stat.islnk
+
+    - name: Check syslog-ng is running
+      ansible.builtin.command:
+        cmd: pgrep -x syslog-ng
+      register: syslog_ng_proc
+      changed_when: false
+
+    - name: Assert syslog-ng process is up
+      ansible.builtin.assert:
+        that:
+          - syslog_ng_proc.rc == 0
+
+- name: Verify end-to-end mTLS log shipping
+  hosts: syslog-client
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Create stable unique markers
+      ansible.builtin.set_fact:
+        molecule_marker: "molecule-mtls-{{ 999999 | random }}"
+        molecule_file_marker: "molecule-file-{{ 999999 | random }}"
+
+    - name: Wait until the client has an established TLS session
+      ansible.builtin.shell: |
+        set -euo pipefail
+        grep -q "Syslog connection established" /var/log/syslog
+      args:
+        executable: /bin/bash
+      register: tls_session
+      retries: 15
+      delay: 2
+      until: tls_session.rc == 0
+      changed_when: false
+
+    - name: Emit a unique log line via logger
+      ansible.builtin.command:
+        cmd: logger -t molecule-test "{{ molecule_marker }}"
+      changed_when: true
+
+    - name: Wait for the logger marker to appear on the syslog server
+      ansible.builtin.shell: |
+        set -euo pipefail
+        test -d /var/log/syslog-remote
+        grep -R "{{ molecule_marker }}" /var/log/syslog-remote/
+      args:
+        executable: /bin/bash
+      delegate_to: syslog-server
+      register: marker_search
+      retries: 20
+      delay: 2
+      until: marker_search.rc == 0
+      changed_when: false
+
+    - name: Assert logger marker was received over mTLS
+      ansible.builtin.assert:
+        that:
+          - molecule_marker in marker_search.stdout
+        fail_msg: Unique client log line was not received by the syslog server
+
+    - name: Ensure app log directory exists on the client
+      ansible.builtin.file:
+        path: /var/log/molecule-app
+        state: directory
+        mode: "0755"
+
+    - name: Append a unique line to a /var/log file on the client
+      ansible.builtin.lineinfile:
+        path: /var/log/molecule-app/test.log
+        line: "{{ molecule_file_marker }}"
+        create: true
+        mode: "0644"
+
+    - name: Wait for the file marker under HOST/molecule-app/test.log on the server
+      ansible.builtin.shell: |
+        set -euo pipefail
+        test -f /var/log/syslog-remote/syslog-client/molecule-app/test.log
+        grep -F "{{ molecule_file_marker }}" \
+          /var/log/syslog-remote/syslog-client/molecule-app/test.log
+      args:
+        executable: /bin/bash
+      delegate_to: syslog-server
+      register: file_marker_search
+      retries: 20
+      delay: 2
+      until: file_marker_search.rc == 0
+      changed_when: false
+
+    - name: Assert /var/log file marker was received over mTLS
+      ansible.builtin.assert:
+        that:
+          - molecule_file_marker in file_marker_search.stdout
+        fail_msg: Client /var/log file line was not received under HOST/molecule-app/test.log

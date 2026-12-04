@@ -1,25 +1,73 @@
 ---
-- name: Copy server configs
-  template:
+- name: Remove client configs on syslog server
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ syslog_conf_d_dir }}/10-client.conf"
+    - "{{ syslog_conf_d_dir }}/20-client-var-log.conf"
+  when: is_syslog_server | bool
+  notify: Restart syslog-ng
+
+- name: Remove server config on syslog client
+  ansible.builtin.file:
+    path: "{{ syslog_conf_d_dir }}/10-server.conf"
+    state: absent
+  when: not (is_syslog_server | bool)
+  notify: Restart syslog-ng
+
+- name: Deploy server TLS config
+  ansible.builtin.template:
     src: 10-server.conf
-    dest: "{{ syslog_dir }}/conf.d/10-server.conf"
+    dest: "{{ syslog_conf_d_dir }}/10-server.conf"
     owner: root
     group: root
-    mode: 0644
-  when: is_syslog_server
+    mode: "0644"
+  when: is_syslog_server | bool
+  notify: Restart syslog-ng
   register: syslog_server_config
 
-- name: Copy client configs
-  template:
+- name: Deploy client TLS config
+  ansible.builtin.template:
     src: 10-client.conf
-    dest: "{{ syslog_dir }}/conf.d/10-client.conf"
+    dest: "{{ syslog_conf_d_dir }}/10-client.conf"
     owner: root
     group: root
-    mode: 0644
-  when: not is_syslog_server
+    mode: "0644"
+  when: not (is_syslog_server | bool)
+  notify: Restart syslog-ng
   register: syslog_client_config
 
-- name: Ensure target configurations are correct
-  command: syslog-ng --syntax-only
+- name: Deploy client /var/log file shipping config
+  ansible.builtin.template:
+    src: 20-client-var-log.conf.j2
+    dest: "{{ syslog_conf_d_dir }}/20-client-var-log.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - not (is_syslog_server | bool)
+    - syslog_client_collect_var_log | bool
   notify: Restart syslog-ng
-  when: syslog_server_config.changed or syslog_client_config.changed or ca_cert.changed
+  register: syslog_client_var_log_config
+
+- name: Remove client /var/log file shipping config when disabled
+  ansible.builtin.file:
+    path: "{{ syslog_conf_d_dir }}/20-client-var-log.conf"
+    state: absent
+  when:
+    - not (is_syslog_server | bool)
+    - not (syslog_client_collect_var_log | bool)
+  notify: Restart syslog-ng
+  register: syslog_client_var_log_removed
+
+- name: Validate syslog-ng configuration syntax
+  ansible.builtin.command:
+    cmd: syslog-ng --syntax-only
+  changed_when: false
+  when: >-
+    (syslog_server_config is changed)
+    or (syslog_client_config is changed)
+    or (syslog_client_var_log_config is defined and syslog_client_var_log_config is changed)
+    or (syslog_client_var_log_removed is defined and syslog_client_var_log_removed is changed)
+    or (syslog_tls_materials_changed | default(false) | bool)

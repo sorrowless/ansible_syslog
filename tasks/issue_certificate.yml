@@ -1,0 +1,192 @@
+---
+- name: Fetch CA certificate from the CA host
+  ansible.builtin.slurp:
+    src: "{{ syslog_ca_cert }}"
+  register: syslog_ca_cert_content
+  delegate_to: "{{ syslog_ca_host }}"
+
+- name: Install CA certificate into syslog-ng trust store
+  ansible.builtin.copy:
+    content: "{{ syslog_ca_cert_content.content | b64decode }}"
+    dest: "{{ syslog_ca_trust_dir }}/{{ syslog_ca_cert_name }}"
+    mode: "0644"
+    owner: root
+    group: root
+  notify: Restart syslog-ng
+  register: syslog_ca_cert_installed
+
+- name: Register CA certificate hash
+  ansible.builtin.command:
+    cmd: openssl x509 -noout -hash -in {{ syslog_ca_trust_dir }}/{{ syslog_ca_cert_name }}
+  register: syslog_cacert_hash
+  changed_when: false
+
+- name: Create CA certificate hash link for OpenSSL
+  ansible.builtin.file:
+    src: "{{ syslog_ca_cert_name }}"
+    dest: "{{ syslog_ca_trust_dir }}/{{ syslog_cacert_hash.stdout }}.0"
+    state: link
+    force: true
+
+- name: Fetch CRL from the CA host
+  ansible.builtin.slurp:
+    src: "{{ syslog_ca_crl }}"
+  register: syslog_ca_crl_content
+  delegate_to: "{{ syslog_ca_host }}"
+
+- name: Install CRL into syslog-ng CRL directory
+  ansible.builtin.copy:
+    content: "{{ syslog_ca_crl_content.content | b64decode }}"
+    dest: "{{ syslog_crl_dir }}/{{ syslog_ca_crl_name }}"
+    mode: "0644"
+    owner: root
+    group: root
+  notify: Restart syslog-ng
+  register: syslog_crl_installed
+
+- name: Create CRL hash link for OpenSSL
+  ansible.builtin.file:
+    src: "{{ syslog_ca_crl_name }}"
+    dest: "{{ syslog_crl_dir }}/{{ syslog_cacert_hash.stdout }}.r0"
+    state: link
+    force: true
+
+- name: Check whether a leaf certificate already exists
+  ansible.builtin.stat:
+    path: "{{ syslog_cert_file }}"
+  register: syslog_existing_cert
+
+- name: Verify existing leaf certificate against CA trust store
+  ansible.builtin.command:
+    cmd: >-
+      openssl verify
+      -CAfile {{ syslog_ca_trust_dir }}/{{ syslog_ca_cert_name }}
+      {{ syslog_cert_file }}
+  register: syslog_cert_verify
+  changed_when: false
+  failed_when: false
+  when: syslog_existing_cert.stat.exists
+
+- name: Decide whether to issue a new leaf certificate
+  ansible.builtin.set_fact:
+    syslog_issue_new_cert: >-
+      {{
+        (not syslog_existing_cert.stat.exists)
+        or ((syslog_cert_verify.rc | default(1)) != 0)
+      }}
+
+- name: Build subjectAltName entries for this host
+  ansible.builtin.set_fact:
+    syslog_cert_san: >-
+      {{
+        ['IP:' ~ syslog_cert_cn, 'DNS:' ~ syslog_cert_cn]
+        if (syslog_cert_cn is match('^([0-9]{1,3}\\.){3}[0-9]{1,3}$'))
+        else ['DNS:' ~ syslog_cert_cn]
+      }}
+  when: syslog_issue_new_cert | bool
+
+- name: Create private key for this host
+  community.crypto.openssl_privatekey:
+    path: "{{ syslog_key_file }}"
+    size: "{{ syslog_key_size }}"
+    type: RSA
+    mode: "{{ syslog_key_mode }}"
+    owner: "{{ syslog_key_owner }}"
+    group: "{{ syslog_key_group }}"
+    backup: true
+  when: syslog_issue_new_cert | bool
+  no_log: true
+  notify: Restart syslog-ng
+
+- name: Create certificate signing request
+  community.crypto.openssl_csr:
+    path: "{{ syslog_csr_file }}"
+    privatekey_path: "{{ syslog_key_file }}"
+    common_name: "{{ syslog_cert_cn }}"
+    country_name: "{{ syslog_cert_country }}"
+    state_or_province_name: "{{ syslog_cert_province }}"
+    locality_name: "{{ syslog_cert_city }}"
+    organization_name: "{{ syslog_cert_org }}"
+    organizational_unit_name: "{{ syslog_cert_ou }}"
+    email_address: "{{ syslog_cert_email }}"
+    subject_alt_name: "{{ syslog_cert_san }}"
+    # Key usage / EKU come from the CA openssl.cnf profile
+    # (server_cert / client_cert) via openssl ca -extensions.
+    mode: "0644"
+    owner: root
+    group: root
+    force: true
+  when: syslog_issue_new_cert | bool
+
+- name: Read CSR content for signing on the CA host
+  ansible.builtin.slurp:
+    src: "{{ syslog_csr_file }}"
+  register: syslog_csr_content
+  when: syslog_issue_new_cert | bool
+
+- name: Stage CSR on the CA host
+  ansible.builtin.copy:
+    content: "{{ syslog_csr_content.content | b64decode }}"
+    dest: "{{ syslog_ca_csr_dir }}/{{ inventory_hostname }}.csr"
+    mode: "0640"
+    owner: root
+    group: root
+  delegate_to: "{{ syslog_ca_host }}"
+  when: syslog_issue_new_cert | bool
+  throttle: 1
+
+- name: Sign CSR on the CA host
+  ansible.builtin.shell: |
+    set -euo pipefail
+    flock "{{ syslog_ca_dir }}/.sign.lock" \
+      openssl ca \
+        -config "{{ syslog_ca_openssl_config }}" \
+        -batch \
+        -extensions "{{ syslog_cert_extension }}" \
+        -days "{{ syslog_cert_days }}" \
+        -in "{{ syslog_ca_csr_dir }}/{{ inventory_hostname }}.csr" \
+        -out "{{ syslog_ca_certs_dir }}/{{ inventory_hostname }}.pem" \
+        -passin env:CA_PASS
+  args:
+    executable: /bin/bash
+  environment:
+    CA_PASS: "{{ hostvars[syslog_ca_host]['ca_privatekey_password'] }}"
+  delegate_to: "{{ syslog_ca_host }}"
+  when: syslog_issue_new_cert | bool
+  throttle: 1
+  no_log: true
+
+- name: Read signed certificate from the CA host
+  ansible.builtin.slurp:
+    src: "{{ syslog_ca_certs_dir }}/{{ inventory_hostname }}.pem"
+  register: syslog_signed_cert
+  delegate_to: "{{ syslog_ca_host }}"
+  when: syslog_issue_new_cert | bool
+
+- name: Install signed certificate on this host
+  ansible.builtin.copy:
+    content: "{{ syslog_signed_cert.content | b64decode }}"
+    dest: "{{ syslog_cert_file }}"
+    mode: "0644"
+    owner: root
+    group: root
+  when: syslog_issue_new_cert | bool
+  notify: Restart syslog-ng
+  register: syslog_cert_installed
+
+- name: Ensure private key permissions
+  ansible.builtin.file:
+    path: "{{ syslog_key_file }}"
+    mode: "{{ syslog_key_mode }}"
+    owner: "{{ syslog_key_owner }}"
+    group: "{{ syslog_key_group }}"
+
+- name: Record whether TLS materials changed
+  ansible.builtin.set_fact:
+    syslog_tls_materials_changed: >-
+      {{
+        (syslog_ca_cert_installed is changed)
+        or (syslog_crl_installed is changed)
+        or (syslog_cert_installed is defined and syslog_cert_installed is changed)
+        or (syslog_issue_new_cert | bool)
+      }}
